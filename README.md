@@ -86,13 +86,26 @@ It installs `dictation-key` to `~/.local/bin` and creates
 `~/.config/dictation-key/config.conf` from `config.example.conf` if it does
 not exist yet.
 
+Add `--sway` to also add or update the key bindings in
+`~/.config/sway/config` (see Sway below):
+
+```bash
+./install.sh --sway
+curl -fsSL https://raw.githubusercontent.com/cbenz/dictation-key/main/install.sh | bash -s -- --sway
+```
+
+The block is delimited by `# >>> dictation-key >>>` and
+`# <<< dictation-key <<<`, so running the installer again replaces it in
+place. Installation refuses to touch the Sway config if a binding already
+uses Print outside that block.
+
 To uninstall, run `./install.sh --uninstall`, or with curl:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/cbenz/dictation-key/main/install.sh | bash -s -- --uninstall
 ```
 
-The script is removed and the config is kept.
+The script and its Sway block are removed and the config is kept.
 
 ## Tests
 
@@ -127,7 +140,9 @@ any dictation tool. Leave one empty to make that event a no-op.
 ## Sway
 
 Sway consumes a bound key, so the key no longer reaches clients while it is
-bound. Add these four lines to `~/.config/sway/config`:
+bound. `./install.sh --sway` adds the three dictation bindings below as a
+managed block in `~/.config/sway/config`. To add them by hand, use these
+lines:
 
 ```
 # Print Screen drives dictation through ~/.local/bin/dictation-key.

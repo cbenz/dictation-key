@@ -4,6 +4,7 @@ set -u
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT="$ROOT/dictation-key"
+unset SWAYSOCK
 
 fail() {
   echo "  FAIL: $*" >&2
@@ -216,6 +217,69 @@ test_help_and_bad_usage() {
   fi
 }
 
+new_install_env() {
+  T="$(mktemp -d)"
+  trap 'rm -rf "$T"' EXIT
+  export HOME="$T"
+  export XDG_CONFIG_HOME="$T/config"
+  export XDG_RUNTIME_DIR="$T/run"
+  mkdir -p "$XDG_CONFIG_HOME/sway" "$XDG_RUNTIME_DIR"
+  SWAY_CONF="$XDG_CONFIG_HOME/sway/config"
+}
+
+test_install_sway_adds_block_idempotently() {
+  new_install_env
+  printf 'bindsym $mod+Return exec foot\n' > "$SWAY_CONF"
+  "$ROOT/install.sh" --sway >/dev/null
+  grep -qF '# >>> dictation-key >>>' "$SWAY_CONF" || fail "block not added"
+  grep -qF 'bindsym $mod+Return exec foot' "$SWAY_CONF" || fail "user config lost"
+  cp "$SWAY_CONF" "$T/once"
+  "$ROOT/install.sh" --sway >/dev/null
+  cmp -s "$T/once" "$SWAY_CONF" || fail "second install changed the config"
+  [[ $(grep -cF '# >>> dictation-key >>>' "$SWAY_CONF") -eq 1 ]] || fail "duplicate blocks"
+}
+
+test_install_sway_replaces_outdated_block() {
+  new_install_env
+  cat > "$SWAY_CONF" <<'EOF'
+# my config
+bindsym $mod+Return exec foot
+# >>> dictation-key >>>
+# stale content
+bindsym --no-repeat Print exec /old/path press
+# <<< dictation-key <<<
+# trailing user line
+bindsym $mod+d exec fuzzel
+EOF
+  "$ROOT/install.sh" --sway >/dev/null
+  grep -qF '# stale content' "$SWAY_CONF" && fail "stale block kept"
+  grep -qF '# my config' "$SWAY_CONF" || fail "leading user content lost"
+  grep -qF '# trailing user line' "$SWAY_CONF" || fail "trailing user content lost"
+  grep -qF "exec $T/.local/bin/dictation-key press" "$SWAY_CONF" || fail "new binding missing"
+  [[ $(grep -cF '# >>> dictation-key >>>' "$SWAY_CONF") -eq 1 ]] || fail "duplicate blocks"
+}
+
+test_install_sway_refuses_conflict() {
+  new_install_env
+  printf 'bindsym --no-repeat Print exec something\n' > "$SWAY_CONF"
+  cp "$SWAY_CONF" "$T/orig"
+  if "$ROOT/install.sh" --sway >/dev/null 2>&1; then
+    fail "install should refuse conflicting binding"
+  fi
+  cmp -s "$T/orig" "$SWAY_CONF" || fail "config modified on conflict"
+  [[ ! -e "$T/.local/bin/dictation-key" ]] || fail "script installed despite conflict"
+}
+
+test_uninstall_removes_sway_block() {
+  new_install_env
+  printf 'bindsym $mod+Return exec foot\n' > "$SWAY_CONF"
+  "$ROOT/install.sh" --sway >/dev/null
+  "$ROOT/install.sh" --uninstall >/dev/null
+  grep -qF '# >>> dictation-key >>>' "$SWAY_CONF" && fail "block not removed"
+  grep -qF 'bindsym $mod+Return exec foot' "$SWAY_CONF" || fail "user config lost"
+  [[ ! -e "$T/.local/bin/dictation-key" ]] || fail "script not removed"
+}
+
 tests=(
   test_hold_starts_and_release_stops
   test_single_tap_does_nothing_in_auto
@@ -229,6 +293,10 @@ tests=(
   test_empty_commands_are_noops
   test_invalid_config_falls_back_to_defaults
   test_help_and_bad_usage
+  test_install_sway_adds_block_idempotently
+  test_install_sway_replaces_outdated_block
+  test_install_sway_refuses_conflict
+  test_uninstall_removes_sway_block
 )
 
 passed=0
