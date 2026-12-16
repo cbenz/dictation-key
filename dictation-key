@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Drive a dictation tool from a key press/release pair sent by a compositor.
+#
+# Usage: dictation-key press|release|cancel
+#
+# The mode and the commands come from ~/.config/dictation-key/config.conf,
+# a shell file sourced as-is:
+#   - auto: double-tap toggles, holding the key is push-to-talk;
+#   - push-to-talk: only holding the key past hold_ms records, release stops;
+#   - double-tap: only two short taps toggle; holding does nothing.
+#
+# A dictation started by double-tap is only stopped by double-tap; holding the
+# key does not stop it. `cancel` also aborts a transcription already running
+# after a hold was released.
+#
+# Config file:
+#   mode=auto
+#   double_tap_ms=300
+#   hold_ms=150
+#   cmd_start="vicinae dictation start"
+#   cmd_stop="vicinae dictation stop"
+#   cmd_toggle="vicinae dictation toggle"
+#   cmd_cancel="vicinae dictation cancel"
+set -u
+
+mode="auto"
+double_tap_ms=300
+hold_ms=150
+cmd_start=""
+cmd_stop=""
+cmd_toggle=""
+cmd_cancel=""
+
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/dictation-key/config.conf"
+if [[ -r "$CONFIG" ]]; then
+  # The config is a shell file and is executed as-is.
+  . "$CONFIG"
+fi
+
+case "$mode" in
+  auto|push-to-talk|double-tap) ;;
+  *) mode="auto" ;;
+esac
+[[ "$double_tap_ms" =~ ^[0-9]+$ ]] || double_tap_ms=300
+[[ "$hold_ms" =~ ^[0-9]+$ ]] || hold_ms=150
+
+# Defined after sourcing the config so it cannot shadow internal variables.
+STATE_DIR="${XDG_RUNTIME_DIR:-/tmp/dictation-key-$UID}"
+mkdir -p "$STATE_DIR" 2>/dev/null || STATE_DIR=/tmp
+STATE="$STATE_DIR/dictation-key.state"
+LOCK="$STATE_DIR/dictation-key.lock"
+
+event="${1:-}"
+if [[ "$event" != press && "$event" != release && "$event" != cancel && "$event" != held ]]; then
+  echo "usage: dictation-key press|release|cancel" >&2
+  exit 2
+fi
+
+exec 9>"$LOCK"
+flock 9
+
+now_ms() { date +%s%3N; }
+run_cmd() {
+  [[ -n "$1" ]] && sh -c "$1"
+}
+read_state() {
+  read -r press_ts last_tap token ptt last_gap toggle_active < <(cat "$STATE" 2>/dev/null || echo "0 0 - 0 0 0")
+  [[ "$press_ts" =~ ^[0-9]+$ ]] || press_ts=0
+  [[ "$last_tap" =~ ^[0-9]+$ ]] || last_tap=0
+  [[ -n "$token" ]] || token="-"
+  [[ "$ptt" =~ ^[0-9]+$ ]] || ptt=0
+  [[ "$last_gap" =~ ^[0-9]+$ ]] || last_gap=0
+  [[ "$toggle_active" =~ ^[0-9]+$ ]] || toggle_active=0
+}
+write_state() { printf '%s %s %s %s %s %s\n' "$1" "$2" "$3" "$4" "$5" "$6" > "$STATE"; }
+
+read_state
+
+if [[ "$event" == held ]]; then
+  # Wakes up hold_ms after a press: ignore the wake-up if that press has
+  # already been released or replaced; otherwise start recording only when the
+  # mode allows push-to-talk and no double-tap dictation is already running.
+  if [[ "$token" != "${2:-}" || "$press_ts" == 0 || "$ptt" != 0 ]]; then
+    exit 0
+  fi
+  if [[ "$mode" == auto || "$mode" == push-to-talk ]] && [[ "$toggle_active" == 0 ]]; then
+    write_state "$press_ts" "$last_tap" "$token" 1 "$last_gap" "$toggle_active"
+    run_cmd "$cmd_start"
+  fi
+  exit 0
+fi
+
+if [[ "$event" == cancel ]]; then
+  write_state 0 0 - 0 "$last_gap" 0
+  run_cmd "$cmd_cancel"
+  exit 0
+fi
+
+if [[ "$event" == press ]]; then
+  # A repeated press while the key is still down (auto-repeat) must not reset
+  # the state of the hold in progress. The compositor also binds it with
+  # --no-repeat.
+  if (( press_ts != 0 )); then
+    exit 0
+  fi
+  t=$(now_ms)
+  token="$$-$t-$RANDOM"
+  write_state "$t" "$last_tap" "$token" 0 "$last_gap" "$toggle_active"
+  if [[ "$mode" == auto || "$mode" == push-to-talk ]] && (( toggle_active == 0 )); then
+    delay=$(printf '%d.%03d' $((hold_ms / 1000)) $((hold_ms % 1000)))
+    # Close the inherited lock fd before sleeping so release is not blocked by
+    # the hold checker.
+    ( exec 9>&-; sleep "$delay"; "$0" held "$token" ) </dev/null >/dev/null 2>&1 &
+  fi
+  exit 0
+fi
+
+# release
+if (( press_ts == 0 )); then
+  exit 0
+fi
+t=$(now_ms)
+if (( ptt == 1 )); then
+  write_state 0 0 - 0 "$last_gap" "$toggle_active"
+  run_cmd "$cmd_stop"
+elif (( t - press_ts >= hold_ms )); then
+  # Released right at the threshold before the checker woke up. A hold is
+  # push-to-talk only when a double-tap dictation is not already running.
+  write_state 0 0 - 0 "$last_gap" "$toggle_active"
+  if (( toggle_active == 0 )) && [[ "$mode" == auto || "$mode" == push-to-talk ]]; then
+    run_cmd "$cmd_start"
+    run_cmd "$cmd_stop"
+  fi
+elif [[ "$mode" == push-to-talk ]]; then
+  # Forced push-to-talk: a short tap does nothing.
+  write_state 0 0 - 0 "$last_gap" "$toggle_active"
+else
+  gap=0
+  if (( last_tap > 0 && press_ts > last_tap )); then
+    gap=$((press_ts - last_tap))
+  fi
+  if (( last_tap > 0 && press_ts - last_tap <= double_tap_ms )); then
+    if (( toggle_active == 1 )); then
+      toggle_active=0
+    else
+      toggle_active=1
+    fi
+    write_state 0 0 - 0 "$gap" "$toggle_active"
+    run_cmd "$cmd_toggle"
+  else
+    write_state 0 "$press_ts" - 0 "$gap" "$toggle_active"
+  fi
+fi

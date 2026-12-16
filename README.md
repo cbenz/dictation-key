@@ -1,0 +1,181 @@
+# dictation-key
+
+Turn one key into a dictation trigger for any dictation tool: hold it to talk
+(push-to-talk), or double-tap it to toggle recording. It is a small bash
+script driven by the key press and release events of your compositor, so it
+never reads `/dev/input`, needs no extra group or permission, and works with
+anything that exposes start/stop/toggle/cancel commands.
+
+```mermaid
+flowchart LR
+    config["config.conf<br/>mode + commands"]
+    keys["Compositor key bindings<br/>(Sway, niri, ...)"]
+
+    keys -->|press / release / cancel| script["dictation-key"]
+    config --> script
+    script -->|start / stop / toggle / cancel| tool["Dictation tool<br/>Vicinae Dictate, ..."]
+    script -->|read / write state + lock| runtime["$XDG_RUNTIME_DIR"]
+```
+
+It keeps the keyboard gesture logic in one place:
+
+- **auto** (default): double-tap toggles, holding the key is push-to-talk;
+  a single short tap does nothing.
+- **push-to-talk**: only holding the key past `hold_ms` records; release
+  stops. Short taps and double taps do nothing.
+- **double-tap**: only two short taps within `double_tap_ms` toggle; holding
+  does nothing.
+
+A dictation started by double-tap is only stopped by double-tap: holding the
+key does not stop it. `cancel` aborts a recording or a transcription in
+progress.
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant Comp as Compositor (Sway)
+    participant Script as dictation-key
+    participant Tool as Dictation tool (Vicinae Dictate)
+
+    Note over User,Tool: Hold past hold_ms (push-to-talk)
+    User->>Comp: hold key
+    Comp->>Script: press
+    Script->>Script: schedule held after hold_ms
+    Script->>Script: held (timer): mark push-to-talk
+    Script->>Tool: start
+    User->>Comp: release
+    Comp->>Script: release
+    Script->>Tool: stop
+
+    Note over User,Tool: Double-tap (toggle)
+    User->>Comp: short tap
+    Comp->>Script: press
+    Comp->>Script: release
+    Script->>Script: remember last tap
+    User->>Comp: short tap again
+    Comp->>Script: press
+    Comp->>Script: release
+    Script->>Script: second tap within double_tap_ms
+    Script->>Tool: toggle
+    Note over User,Tool: Next double-tap sends toggle again
+```
+
+## Requirements
+
+- bash
+- GNU coreutils (`date +%s%3N` for millisecond timestamps)
+- `flock` from util-linux
+- a compositor that can bind both key press and key release, or a shortcut
+  tool that fires on press and release
+
+## Install
+
+Run the install script:
+
+```bash
+./install.sh
+```
+
+It installs `dictation-key` to `~/.local/bin` and creates
+`~/.config/dictation-key/config.conf` from `config.example.conf` if it does
+not exist yet. `./install.sh --uninstall` removes the script and keeps the
+config.
+
+## Configuration
+
+The config lives in `~/.config/dictation-key/config.conf`
+(`$XDG_CONFIG_HOME/dictation-key/config.conf`). It is a shell file sourced
+as-is, so it can contain comments and shell syntax; `config.example.conf`
+shows every key:
+
+```sh
+mode=auto
+double_tap_ms=300
+hold_ms=150
+
+cmd_start="vicinae dictation start"
+cmd_stop="vicinae dictation stop"
+cmd_toggle="vicinae dictation toggle"
+cmd_cancel="vicinae dictation cancel"
+```
+
+The `cmd_*` variables hold shell commands run on each event, so you can bind
+any dictation tool. Leave one empty to make that event a no-op.
+
+## Sway
+
+Sway consumes a bound key, so the key no longer reaches clients while it is
+bound. Add these four lines to `~/.config/sway/config`:
+
+```
+# Print Screen drives dictation through ~/.local/bin/dictation-key.
+# --no-repeat is required: sway repeats held bindings by default, and a
+# repeated press would reset the hold state before release.
+bindsym --no-repeat Print exec ~/.local/bin/dictation-key press
+bindsym --release Print exec ~/.local/bin/dictation-key release
+bindsym Shift+Print exec ~/.local/bin/dictation-key cancel
+bindsym $mod+Ctrl+Print exec vicinae vicinae://launch/dictation/history
+```
+
+With this setup:
+
+- hold Print Screen, speak, release: recording starts after `hold_ms` and
+  release starts transcription;
+- double-tap Print Screen: starts recording and keeps it running until the
+  next double-tap;
+- Shift+Print Screen: cancels, including a transcription still in progress.
+  Releasing Print during a hold starts transcribing at once, and a quick
+  Shift+Print right after throws that transcription away;
+- `$mod+Ctrl+Print` opens Vicinae's dictation history (a plain Vicinae
+  deeplink, not part of this script).
+
+The same `press`/`release` pair maps to other compositors or desktop shortcut
+settings as long as both events can be bound (for example niri's
+`press {}`/`release {}` bindings, or a shortcut tool that fires on press and
+release).
+
+## Vicinae example
+
+Vicinae's dictation is controlled from the command line, which is what the
+example commands use:
+
+```bash
+vicinae dictation start
+vicinae dictation stop
+vicinae dictation toggle
+vicinae dictation cancel
+```
+
+Vicinae's built-in push-to-talk only works on Hyprland for now, so on Sway
+this script supplies the gesture handling and calls the CLI above.
+
+## Other dictation tools
+
+Set `cmd_*` to any tool with start/stop/toggle commands, for example:
+
+```sh
+cmd_start="voxtype record start"
+cmd_stop="voxtype record stop"
+cmd_toggle="voxtype record toggle"
+cmd_cancel="voxtype record cancel"
+```
+
+Empty commands are skipped, so a tool without a cancel command still works:
+
+```sh
+cmd_start="my-dictation start"
+cmd_stop="my-dictation stop"
+cmd_toggle="my-dictation toggle"
+cmd_cancel=""
+```
+
+## State and locking
+
+State is kept in `$XDG_RUNTIME_DIR/dictation-key.state`, guarded by a lock on
+`$XDG_RUNTIME_DIR/dictation-key.lock` so overlapping key events are handled
+one at a time. When `XDG_RUNTIME_DIR` is unset, it falls back to
+`/tmp/dictation-key-$UID`. Nothing persists across logout.
+
+## License
+
+MIT
