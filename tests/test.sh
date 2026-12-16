@@ -279,6 +279,14 @@ EOF
   [[ $(grep -cF '# >>> dictation-key >>>' "$SWAY_CONF") -eq 1 ]] || fail "duplicate blocks"
 }
 
+test_install_sway_allows_modified_print_bindings() {
+  new_install_env
+  printf 'bindsym $mod+Print exec annotate\nbindsym $mod+Shift+Print exec screen\n' > "$SWAY_CONF"
+  "$ROOT/install.sh" --sway >/dev/null || fail "unrelated Print bindings blocked install"
+  grep -qF '# >>> dictation-key >>>' "$SWAY_CONF" || fail "block not added"
+  grep -qF 'bindsym $mod+Print exec annotate' "$SWAY_CONF" || fail "existing bindings lost"
+}
+
 test_install_sway_refuses_conflict() {
   new_install_env
   printf 'bindsym --no-repeat Print exec something\n' > "$SWAY_CONF"
@@ -316,6 +324,7 @@ tests=(
   test_help_and_bad_usage
   test_install_sway_adds_block_idempotently
   test_install_sway_replaces_outdated_block
+  test_install_sway_allows_modified_print_bindings
   test_install_sway_refuses_conflict
   test_uninstall_removes_sway_block
 )

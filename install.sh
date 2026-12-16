@@ -78,7 +78,17 @@ EOF
 }
 
 sway_conflicts() {
-  grep -Eq '^[[:space:]]*(bindsym|bindcode)[[:space:]].*Print([[:space:]]|$)' "$SWAY_CONFIG"
+  awk '
+    $1 == "bindsym" {
+      i = 2
+      while (i <= NF && $i ~ /^--/) i++
+      if ($i == "Print" || $i == "Shift+Print") {
+        print
+        found = 1
+      }
+    }
+    END { exit !found }
+  ' "$SWAY_CONFIG"
 }
 
 check_sway_config() {
@@ -94,9 +104,10 @@ check_sway_config() {
     echo "Refusing to modify $SWAY_CONFIG: $SWAY_END has no matching $SWAY_START" >&2
     exit 1
   fi
-  if sway_conflicts; then
+  local conflicts
+  if conflicts="$(sway_conflicts)"; then
     echo "Refusing to modify $SWAY_CONFIG: an existing binding uses Print:" >&2
-    grep -E '^[[:space:]]*(bindsym|bindcode)[[:space:]].*Print([[:space:]]|$)' "$SWAY_CONFIG" >&2 || true
+    printf '%s\n' "$conflicts" >&2
     exit 1
   fi
 }
