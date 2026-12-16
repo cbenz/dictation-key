@@ -70,16 +70,29 @@ sequenceDiagram
 
 ## Install
 
-Run the install script:
+From a checkout:
 
 ```bash
 ./install.sh
 ```
 
+Or directly from GitHub (needs `curl`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/cbenz/dictation-key/main/install.sh | bash
+```
+
 It installs `dictation-key` to `~/.local/bin` and creates
 `~/.config/dictation-key/config.conf` from `config.example.conf` if it does
-not exist yet. `./install.sh --uninstall` removes the script and keeps the
-config.
+not exist yet.
+
+To uninstall, run `./install.sh --uninstall`, or with curl:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/cbenz/dictation-key/main/install.sh | bash -s -- --uninstall
+```
+
+The script is removed and the config is kept.
 
 ## Configuration
 
