@@ -11,15 +11,8 @@ fail() {
   exit 1
 }
 
-new_env() {
+write_config() {
   local mode="$1" hold_ms="$2" double_tap_ms="$3"
-  T="$(mktemp -d)"
-  trap 'rm -rf "$T"' EXIT
-  export XDG_CONFIG_HOME="$T/config"
-  export XDG_RUNTIME_DIR="$T/run"
-  mkdir -p "$XDG_CONFIG_HOME/dictation-key" "$XDG_RUNTIME_DIR"
-  LOG="$T/log"
-  : > "$LOG"
   cat > "$XDG_CONFIG_HOME/dictation-key/config.conf" <<EOF
 mode=$mode
 hold_ms=$hold_ms
@@ -31,9 +24,32 @@ cmd_cancel="echo cancel >> '$LOG'"
 EOF
 }
 
+# Dictation timestamps come from a fake date on PATH so the timing assertions
+# do not depend on how fast the CI runner starts bash.
+new_env() {
+  local mode="$1" hold_ms="$2" double_tap_ms="$3"
+  T="$(mktemp -d)"
+  trap 'rm -rf "$T"' EXIT
+  export XDG_CONFIG_HOME="$T/config"
+  export XDG_RUNTIME_DIR="$T/run"
+  mkdir -p "$XDG_CONFIG_HOME/dictation-key" "$XDG_RUNTIME_DIR" "$T/bin"
+  printf '#!/bin/sh\ncat "$CLOCK_FILE"\n' > "$T/bin/date"
+  chmod +x "$T/bin/date"
+  export PATH="$T/bin:$PATH"
+  export CLOCK_FILE="$T/clock"
+  clock 1000
+  LOG="$T/log"
+  : > "$LOG"
+  write_config "$mode" "$hold_ms" "$double_tap_ms"
+}
+
+clock() {
+  printf '%s\n' "$1" > "$CLOCK_FILE"
+}
+
 wait_line() {
   local line="$1" i
-  for ((i = 0; i < 100; i++)); do
+  for ((i = 0; i < 200; i++)); do
     grep -qx "$line" "$LOG" 2>/dev/null && return 0
     sleep 0.01
   done
@@ -42,7 +58,7 @@ wait_line() {
 
 wait_count() {
   local want="$1" i got
-  for ((i = 0; i < 100; i++)); do
+  for ((i = 0; i < 200; i++)); do
     got=$(wc -l < "$LOG" 2>/dev/null || echo 0)
     (( got >= want )) && return 0
     sleep 0.01
@@ -64,25 +80,33 @@ double_tap() {
 }
 
 test_hold_starts_and_release_stops() {
-  new_env auto 250 600
+  new_env auto 50 600
   "$SCRIPT" press
   wait_line start || fail "start not called after hold_ms"
+  clock 2000
   "$SCRIPT" release
   wait_line stop || fail "stop not called on release"
   assert_log $'start\nstop'
 }
 
-test_single_tap_does_nothing_in_auto() {
-  new_env auto 250 600
+test_release_past_threshold_before_timer() {
+  new_env auto 5000 300
   "$SCRIPT" press
-  sleep 0.02
+  clock 6000
   "$SCRIPT" release
-  sleep 0.35
+  assert_log $'start\nstop'
+}
+
+test_single_tap_does_nothing_in_auto() {
+  new_env auto 5000 600
+  "$SCRIPT" press
+  clock 1050
+  "$SCRIPT" release
   assert_log ""
 }
 
 test_double_tap_toggles_both_ways() {
-  new_env auto 250 600
+  new_env auto 5000 600
   double_tap
   wait_line toggle || fail "toggle not called on double-tap"
   double_tap
@@ -91,13 +115,14 @@ test_double_tap_toggles_both_ways() {
 }
 
 test_hold_does_not_stop_double_tap_recording() {
-  new_env auto 200 600
+  new_env auto 50 600
   double_tap
   wait_line toggle || fail "toggle not called"
+  clock 2000
   "$SCRIPT" press
-  sleep 0.3
+  sleep 0.1
+  clock 3000
   "$SCRIPT" release
-  sleep 0.06
   assert_log $'toggle'
   double_tap
   wait_count 2 || fail "second double-tap did not toggle"
@@ -105,14 +130,14 @@ test_hold_does_not_stop_double_tap_recording() {
 }
 
 test_push_to_talk_ignores_taps_and_double_taps() {
-  new_env push-to-talk 250 600
+  new_env push-to-talk 5000 600
   "$SCRIPT" press
-  sleep 0.02
+  clock 1020
   "$SCRIPT" release
-  sleep 0.02
   double_tap
-  sleep 0.35
   assert_log ""
+  write_config push-to-talk 50 600
+  clock 2000
   "$SCRIPT" press
   wait_line start || fail "start not called on hold"
   "$SCRIPT" release
@@ -121,38 +146,39 @@ test_push_to_talk_ignores_taps_and_double_taps() {
 }
 
 test_double_tap_mode_ignores_hold_and_single_tap() {
-  new_env double-tap 250 600
+  new_env double-tap 5000 600
   "$SCRIPT" press
-  sleep 0.35
+  clock 6000
   "$SCRIPT" release
+  clock 7000
   "$SCRIPT" press
-  sleep 0.02
+  clock 7050
   "$SCRIPT" release
-  sleep 0.35
   assert_log ""
-  sleep 0.65
+  clock 8000
   double_tap
   wait_line toggle || fail "toggle not called on double-tap"
   assert_log $'toggle'
 }
 
 test_cancel_stops_hold_and_clears_state() {
-  new_env auto 250 600
+  new_env auto 50 600
   "$SCRIPT" press
   wait_line start || fail "start not called on hold"
+  clock 2000
   "$SCRIPT" cancel
   wait_line cancel || fail "cancel not called"
   "$SCRIPT" release
-  sleep 0.05
   assert_log $'start\ncancel'
 }
 
 test_cancel_clears_toggle_state() {
-  new_env auto 250 600
+  new_env auto 50 600
   double_tap
   wait_line toggle || fail "toggle not called"
   "$SCRIPT" cancel
   wait_line cancel || fail "cancel not called"
+  clock 2000
   "$SCRIPT" press
   wait_line start || fail "hold ignored after cancel cleared toggle"
   "$SCRIPT" release
@@ -161,23 +187,21 @@ test_cancel_clears_toggle_state() {
 }
 
 test_repeated_press_is_ignored() {
-  new_env auto 250 600
+  new_env auto 50 600
   "$SCRIPT" press
   "$SCRIPT" press
   wait_line start || fail "start not called on hold"
+  clock 2000
   "$SCRIPT" release
   wait_line stop || fail "stop not called on release"
   assert_log $'start\nstop'
 }
 
 test_empty_commands_are_noops() {
-  T="$(mktemp -d)"
-  trap 'rm -rf "$T"' EXIT
-  export XDG_CONFIG_HOME="$T/config" XDG_RUNTIME_DIR="$T/run"
-  mkdir -p "$XDG_CONFIG_HOME/dictation-key" "$XDG_RUNTIME_DIR"
+  new_env auto 50 600
   cat > "$XDG_CONFIG_HOME/dictation-key/config.conf" <<'EOF'
 mode=auto
-hold_ms=200
+hold_ms=50
 double_tap_ms=600
 cmd_start=""
 cmd_stop=""
@@ -185,18 +209,14 @@ cmd_toggle=""
 cmd_cancel=""
 EOF
   "$SCRIPT" press
-  sleep 0.3
+  sleep 0.1
+  clock 2000
   "$SCRIPT" release
   "$SCRIPT" cancel
 }
 
 test_invalid_config_falls_back_to_defaults() {
-  T="$(mktemp -d)"
-  trap 'rm -rf "$T"' EXIT
-  export XDG_CONFIG_HOME="$T/config" XDG_RUNTIME_DIR="$T/run"
-  mkdir -p "$XDG_CONFIG_HOME/dictation-key" "$XDG_RUNTIME_DIR"
-  LOG="$T/log"
-  : > "$LOG"
+  new_env auto 50 600
   cat > "$XDG_CONFIG_HOME/dictation-key/config.conf" <<EOF
 mode=bogus
 hold_ms=250
@@ -282,6 +302,7 @@ test_uninstall_removes_sway_block() {
 
 tests=(
   test_hold_starts_and_release_stops
+  test_release_past_threshold_before_timer
   test_single_tap_does_nothing_in_auto
   test_double_tap_toggles_both_ways
   test_hold_does_not_stop_double_tap_recording
