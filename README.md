@@ -62,9 +62,10 @@ sequenceDiagram
 
 ## Requirements
 
-- bash
-- GNU coreutils (`date +%s%3N` for millisecond timestamps)
-- `flock` from util-linux
+- [bash](https://www.gnu.org/software/bash/)
+- [GNU coreutils](https://www.gnu.org/software/coreutils/) (`date +%s%3N` for
+  millisecond timestamps)
+- `flock` from [util-linux](https://github.com/util-linux/util-linux)
 - a compositor that can bind both key press and key release, or a shortcut
   tool that fires on press and release
 
@@ -87,7 +88,7 @@ It installs `dictation-key` to `~/.local/bin` and creates
 not exist yet.
 
 Add `--sway` to also add or update the key bindings in
-`~/.config/sway/config` (see Sway below):
+`~/.config/sway/config` (see [Sway](https://swaywm.org/) below):
 
 ```bash
 ./install.sh --sway
@@ -139,8 +140,8 @@ any dictation tool. Leave one empty to make that event a no-op.
 
 ## Sway
 
-Sway consumes a bound key, so the key no longer reaches clients while it is
-bound. `./install.sh --sway` adds the three dictation bindings below as a
+[Sway](https://swaywm.org/) consumes a bound key, so the key no longer
+reaches clients while it is bound. `./install.sh --sway` adds the three dictation bindings below as a
 managed block in `~/.config/sway/config`. To add them by hand, use these
 lines:
 
@@ -163,18 +164,18 @@ With this setup:
 - Shift+Print Screen: cancels, including a transcription still in progress.
   Releasing Print during a hold starts transcribing at once, and a quick
   Shift+Print right after throws that transcription away;
-- `$mod+Ctrl+Print` opens Vicinae's dictation history (a plain Vicinae
-  deeplink, not part of this script).
+- `$mod+Ctrl+Print` opens [Vicinae](https://vicinae.com/)'s dictation
+  history (a plain Vicinae deeplink, not part of this script).
 
 The same `press`/`release` pair maps to other compositors or desktop shortcut
-settings as long as both events can be bound (for example niri's
-`press {}`/`release {}` bindings, or a shortcut tool that fires on press and
-release).
+settings as long as both events can be bound (for example
+[niri](https://github.com/YaLTeR/niri)'s `press {}`/`release {}` bindings, or
+a shortcut tool that fires on press and release).
 
 ## Vicinae example
 
-Vicinae's dictation is controlled from the command line, which is what the
-example commands use:
+[Vicinae](https://github.com/vicinaehq/vicinae)'s dictation is controlled
+from the command line, which is what the example commands use:
 
 ```bash
 vicinae dictation start
@@ -183,12 +184,14 @@ vicinae dictation toggle
 vicinae dictation cancel
 ```
 
-Vicinae's built-in push-to-talk only works on Hyprland for now, so on Sway
-this script supplies the gesture handling and calls the CLI above.
+Vicinae's built-in push-to-talk only works on
+[Hyprland](https://hypr.land/) for now, so on Sway this script supplies the
+gesture handling and calls the CLI above.
 
 ## Other dictation tools
 
-Set `cmd_*` to any tool with start/stop/toggle commands, for example:
+Set `cmd_*` to any tool with start/stop/toggle commands, for example
+[Voxtype](https://voxtype.io/):
 
 ```sh
 cmd_start="voxtype record start"
