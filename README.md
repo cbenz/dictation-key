@@ -94,6 +94,15 @@ curl -fsSL https://raw.githubusercontent.com/cbenz/dictation-key/main/install.sh
 
 The script is removed and the config is kept.
 
+## Tests
+
+Run the test suite, which exercises the hold, double-tap, cancel and mode
+state machine with fake dictation commands:
+
+```bash
+./tests/test.sh
+```
+
 ## Configuration
 
 The config lives in `~/.config/dictation-key/config.conf`

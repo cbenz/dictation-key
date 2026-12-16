@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# Tests for dictation-key, run with ./tests/test.sh
+set -u
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT="$ROOT/dictation-key"
+
+fail() {
+  echo "  FAIL: $*" >&2
+  exit 1
+}
+
+new_env() {
+  local mode="$1" hold_ms="$2" double_tap_ms="$3"
+  T="$(mktemp -d)"
+  trap 'rm -rf "$T"' EXIT
+  export XDG_CONFIG_HOME="$T/config"
+  export XDG_RUNTIME_DIR="$T/run"
+  mkdir -p "$XDG_CONFIG_HOME/dictation-key" "$XDG_RUNTIME_DIR"
+  LOG="$T/log"
+  : > "$LOG"
+  cat > "$XDG_CONFIG_HOME/dictation-key/config.conf" <<EOF
+mode=$mode
+hold_ms=$hold_ms
+double_tap_ms=$double_tap_ms
+cmd_start="echo start >> '$LOG'"
+cmd_stop="echo stop >> '$LOG'"
+cmd_toggle="echo toggle >> '$LOG'"
+cmd_cancel="echo cancel >> '$LOG'"
+EOF
+}
+
+wait_line() {
+  local line="$1" i
+  for ((i = 0; i < 100; i++)); do
+    grep -qx "$line" "$LOG" 2>/dev/null && return 0
+    sleep 0.01
+  done
+  return 1
+}
+
+wait_count() {
+  local want="$1" i got
+  for ((i = 0; i < 100; i++)); do
+    got=$(wc -l < "$LOG" 2>/dev/null || echo 0)
+    (( got >= want )) && return 0
+    sleep 0.01
+  done
+  return 1
+}
+
+assert_log() {
+  local want="$1" got
+  got=$(cat "$LOG")
+  [[ "$got" == "$want" ]] || fail "log: want [$want], got [$got]"
+}
+
+double_tap() {
+  "$SCRIPT" press
+  "$SCRIPT" release
+  "$SCRIPT" press
+  "$SCRIPT" release
+}
+
+test_hold_starts_and_release_stops() {
+  new_env auto 250 600
+  "$SCRIPT" press
+  wait_line start || fail "start not called after hold_ms"
+  "$SCRIPT" release
+  wait_line stop || fail "stop not called on release"
+  assert_log $'start\nstop'
+}
+
+test_single_tap_does_nothing_in_auto() {
+  new_env auto 250 600
+  "$SCRIPT" press
+  sleep 0.02
+  "$SCRIPT" release
+  sleep 0.35
+  assert_log ""
+}
+
+test_double_tap_toggles_both_ways() {
+  new_env auto 250 600
+  double_tap
+  wait_line toggle || fail "toggle not called on double-tap"
+  double_tap
+  wait_count 2 || fail "toggle not called on second double-tap"
+  assert_log $'toggle\ntoggle'
+}
+
+test_hold_does_not_stop_double_tap_recording() {
+  new_env auto 200 600
+  double_tap
+  wait_line toggle || fail "toggle not called"
+  "$SCRIPT" press
+  sleep 0.3
+  "$SCRIPT" release
+  sleep 0.06
+  assert_log $'toggle'
+  double_tap
+  wait_count 2 || fail "second double-tap did not toggle"
+  assert_log $'toggle\ntoggle'
+}
+
+test_push_to_talk_ignores_taps_and_double_taps() {
+  new_env push-to-talk 250 600
+  "$SCRIPT" press
+  sleep 0.02
+  "$SCRIPT" release
+  sleep 0.02
+  double_tap
+  sleep 0.35
+  assert_log ""
+  "$SCRIPT" press
+  wait_line start || fail "start not called on hold"
+  "$SCRIPT" release
+  wait_line stop || fail "stop not called on release"
+  assert_log $'start\nstop'
+}
+
+test_double_tap_mode_ignores_hold_and_single_tap() {
+  new_env double-tap 250 600
+  "$SCRIPT" press
+  sleep 0.35
+  "$SCRIPT" release
+  "$SCRIPT" press
+  sleep 0.02
+  "$SCRIPT" release
+  sleep 0.35
+  assert_log ""
+  sleep 0.65
+  double_tap
+  wait_line toggle || fail "toggle not called on double-tap"
+  assert_log $'toggle'
+}
+
+test_cancel_stops_hold_and_clears_state() {
+  new_env auto 250 600
+  "$SCRIPT" press
+  wait_line start || fail "start not called on hold"
+  "$SCRIPT" cancel
+  wait_line cancel || fail "cancel not called"
+  "$SCRIPT" release
+  sleep 0.05
+  assert_log $'start\ncancel'
+}
+
+test_cancel_clears_toggle_state() {
+  new_env auto 250 600
+  double_tap
+  wait_line toggle || fail "toggle not called"
+  "$SCRIPT" cancel
+  wait_line cancel || fail "cancel not called"
+  "$SCRIPT" press
+  wait_line start || fail "hold ignored after cancel cleared toggle"
+  "$SCRIPT" release
+  wait_line stop || fail "stop not called"
+  assert_log $'toggle\ncancel\nstart\nstop'
+}
+
+test_repeated_press_is_ignored() {
+  new_env auto 250 600
+  "$SCRIPT" press
+  "$SCRIPT" press
+  wait_line start || fail "start not called on hold"
+  "$SCRIPT" release
+  wait_line stop || fail "stop not called on release"
+  assert_log $'start\nstop'
+}
+
+test_empty_commands_are_noops() {
+  T="$(mktemp -d)"
+  trap 'rm -rf "$T"' EXIT
+  export XDG_CONFIG_HOME="$T/config" XDG_RUNTIME_DIR="$T/run"
+  mkdir -p "$XDG_CONFIG_HOME/dictation-key" "$XDG_RUNTIME_DIR"
+  cat > "$XDG_CONFIG_HOME/dictation-key/config.conf" <<'EOF'
+mode=auto
+hold_ms=200
+double_tap_ms=600
+cmd_start=""
+cmd_stop=""
+cmd_toggle=""
+cmd_cancel=""
+EOF
+  "$SCRIPT" press
+  sleep 0.3
+  "$SCRIPT" release
+  "$SCRIPT" cancel
+}
+
+test_invalid_config_falls_back_to_defaults() {
+  T="$(mktemp -d)"
+  trap 'rm -rf "$T"' EXIT
+  export XDG_CONFIG_HOME="$T/config" XDG_RUNTIME_DIR="$T/run"
+  mkdir -p "$XDG_CONFIG_HOME/dictation-key" "$XDG_RUNTIME_DIR"
+  LOG="$T/log"
+  : > "$LOG"
+  cat > "$XDG_CONFIG_HOME/dictation-key/config.conf" <<EOF
+mode=bogus
+hold_ms=250
+double_tap_ms=600
+cmd_toggle="echo toggle >> '$LOG'"
+EOF
+  double_tap
+  wait_line toggle || fail "fallback did not keep auto mode"
+  assert_log $'toggle'
+}
+
+test_help_and_bad_usage() {
+  "$SCRIPT" --help >/dev/null || fail "--help did not exit 0"
+  if "$SCRIPT" bogus >/dev/null 2>&1; then
+    fail "bad argument did not fail"
+  else
+    [[ $? -eq 2 ]] || fail "bad argument should exit 2"
+  fi
+}
+
+tests=(
+  test_hold_starts_and_release_stops
+  test_single_tap_does_nothing_in_auto
+  test_double_tap_toggles_both_ways
+  test_hold_does_not_stop_double_tap_recording
+  test_push_to_talk_ignores_taps_and_double_taps
+  test_double_tap_mode_ignores_hold_and_single_tap
+  test_cancel_stops_hold_and_clears_state
+  test_cancel_clears_toggle_state
+  test_repeated_press_is_ignored
+  test_empty_commands_are_noops
+  test_invalid_config_falls_back_to_defaults
+  test_help_and_bad_usage
+)
+
+passed=0
+failed=0
+for t in "${tests[@]}"; do
+  if ( set -eu; "$t" ); then
+    echo "ok $t"
+    passed=$((passed + 1))
+  else
+    echo "not ok $t"
+    failed=$((failed + 1))
+  fi
+done
+
+echo "$passed passed, $failed failed"
+[[ $failed -eq 0 ]]
