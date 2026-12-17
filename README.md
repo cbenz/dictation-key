@@ -1,10 +1,10 @@
 # dictation-key
 
-Turn one key into a dictation trigger for any dictation tool: hold it to talk
-(push-to-talk), or double-tap it to toggle recording. It is a small bash
-script driven by the key press and release events of your compositor, so it
-never reads `/dev/input`, needs no extra group or permission, and works with
-anything that exposes start/stop/toggle/cancel commands.
+Turn one key into a dictation trigger for any dictation tool: hold it to
+talk or latch it on, or double-tap to start and single-tap to stop. It is a
+small bash script driven by the key press and release events of your
+compositor, so it never reads `/dev/input`, needs no extra group or
+permission, and works with anything that exposes start/stop/cancel commands.
 
 ```mermaid
 flowchart LR
@@ -13,22 +13,25 @@ flowchart LR
 
     keys -->|press / release / cancel| script["dictation-key"]
     config --> script
-    script -->|start / stop / toggle / cancel| tool["Dictation tool<br/>Vicinae Dictate, ..."]
+    script -->|start / stop / cancel| tool["Dictation tool<br/>Vicinae Dictate, ..."]
     script -->|read / write state + lock| runtime["$XDG_RUNTIME_DIR"]
 ```
 
 It keeps the keyboard gesture logic in one place:
 
-- **auto** (default): double-tap toggles, holding the key is push-to-talk;
-  a single short tap does nothing.
+- **auto** (default): double-tap starts recording and a single short tap
+  stops it; holding the key past `hold_ms` also starts recording, releasing
+  within `latch_ms` of the start keeps it running (next press stops), releasing
+  later stops it like push-to-talk.
 - **push-to-talk**: only holding the key past `hold_ms` records; release
   stops. Short taps and double taps do nothing.
-- **double-tap**: only two short taps within `double_tap_ms` toggle; holding
-  does nothing.
+- **double-tap**: two short taps within `double_tap_ms` start recording, a
+  single tap stops it; holding does nothing.
+- **latch**: the same hold as auto, without double-tap or single-tap
+  handling. Short taps and double taps do nothing.
 
-A dictation started by double-tap is only stopped by double-tap: holding the
-key does not stop it. `cancel` aborts a recording or a transcription in
-progress.
+A dictation started by double-tap is stopped by a single tap: holding the key
+does not stop it. `cancel` aborts a recording or a transcription in progress.
 
 ```mermaid
 sequenceDiagram
@@ -37,17 +40,21 @@ sequenceDiagram
     participant Script as dictation-key
     participant Tool as Dictation tool (Vicinae Dictate)
 
-    Note over User,Tool: Hold past hold_ms (push-to-talk)
+    Note over User,Tool: Hold past hold_ms
     User->>Comp: hold key
     Comp->>Script: press
     Script->>Script: schedule held after hold_ms
-    Script->>Script: held (timer): mark push-to-talk
+    Script->>Script: held (timer): start recording
     Script->>Tool: start
     User->>Comp: release
     Comp->>Script: release
-    Script->>Tool: stop
+    alt released within latch_ms
+        Script->>Script: latch until next press
+    else released later
+        Script->>Tool: stop
+    end
 
-    Note over User,Tool: Double-tap (toggle)
+    Note over User,Tool: Double-tap starts, single tap stops
     User->>Comp: short tap
     Comp->>Script: press
     Comp->>Script: release
@@ -56,8 +63,11 @@ sequenceDiagram
     Comp->>Script: press
     Comp->>Script: release
     Script->>Script: second tap within double_tap_ms
-    Script->>Tool: toggle
-    Note over User,Tool: Next double-tap sends toggle again
+    Script->>Tool: start
+    Note over User,Tool: Single tap stops it
+    User->>Comp: short tap
+    Comp->>Script: press / release
+    Script->>Tool: stop
 ```
 
 ## Requirements
@@ -128,10 +138,10 @@ shows every key:
 mode=auto
 double_tap_ms=300
 hold_ms=150
+latch_ms=1000
 
 cmd_start="vicinae dictation start"
 cmd_stop="vicinae dictation stop"
-cmd_toggle="vicinae dictation toggle"
 cmd_cancel="vicinae dictation cancel"
 ```
 
@@ -157,12 +167,12 @@ bindsym $mod+Ctrl+Print exec vicinae vicinae://launch/dictation/history
 
 With this setup:
 
-- hold Print Screen, speak, release: recording starts after `hold_ms` and
-  release starts transcription;
-- double-tap Print Screen: starts recording and keeps it running until the
-  next double-tap;
+- hold Print Screen past `hold_ms`: recording starts; releasing within
+  `latch_ms` keeps it running until the next press, releasing later stops it
+  and starts transcription;
+- double-tap Print Screen: starts recording, and a single tap stops it;
 - Shift+Print Screen: cancels, including a transcription still in progress.
-  Releasing Print during a hold starts transcribing at once, and a quick
+  Releasing after the latch window starts transcribing at once, and a quick
   Shift+Print right after throws that transcription away;
 - `$mod+Ctrl+Print` opens [Vicinae](https://vicinae.com/)'s dictation
   history (a plain Vicinae deeplink, not part of this script).
@@ -180,7 +190,6 @@ from the command line, which is what the example commands use:
 ```bash
 vicinae dictation start
 vicinae dictation stop
-vicinae dictation toggle
 vicinae dictation cancel
 ```
 
@@ -190,13 +199,12 @@ gesture handling and calls the CLI above.
 
 ## Other dictation tools
 
-Set `cmd_*` to any tool with start/stop/toggle commands, for example
+Set `cmd_*` to any tool with start/stop commands, for example
 [Voxtype](https://voxtype.io/):
 
 ```sh
 cmd_start="voxtype record start"
 cmd_stop="voxtype record stop"
-cmd_toggle="voxtype record toggle"
 cmd_cancel="voxtype record cancel"
 ```
 
@@ -205,7 +213,6 @@ Empty commands are skipped, so a tool without a cancel command still works:
 ```sh
 cmd_start="my-dictation start"
 cmd_stop="my-dictation stop"
-cmd_toggle="my-dictation toggle"
 cmd_cancel=""
 ```
 

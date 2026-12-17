@@ -12,14 +12,14 @@ fail() {
 }
 
 write_config() {
-  local mode="$1" hold_ms="$2" double_tap_ms="$3"
+  local mode="$1" hold_ms="$2" double_tap_ms="$3" latch_ms="${4:-1000}"
   cat > "$XDG_CONFIG_HOME/dictation-key/config.conf" <<EOF
 mode=$mode
 hold_ms=$hold_ms
 double_tap_ms=$double_tap_ms
+latch_ms=$latch_ms
 cmd_start="echo start >> '$LOG'"
 cmd_stop="echo stop >> '$LOG'"
-cmd_toggle="echo toggle >> '$LOG'"
 cmd_cancel="echo cancel >> '$LOG'"
 EOF
 }
@@ -27,7 +27,7 @@ EOF
 # Dictation timestamps come from a fake date on PATH so the timing assertions
 # do not depend on how fast the CI runner starts bash.
 new_env() {
-  local mode="$1" hold_ms="$2" double_tap_ms="$3"
+  local mode="$1" hold_ms="$2" double_tap_ms="$3" latch_ms="${4:-1000}"
   T="$(mktemp -d)"
   trap 'rm -rf "$T"' EXIT
   export XDG_CONFIG_HOME="$T/config"
@@ -40,7 +40,7 @@ new_env() {
   clock 1000
   LOG="$T/log"
   : > "$LOG"
-  write_config "$mode" "$hold_ms" "$double_tap_ms"
+  write_config "$mode" "$hold_ms" "$double_tap_ms" "$latch_ms"
 }
 
 clock() {
@@ -83,7 +83,7 @@ test_hold_starts_and_release_stops() {
   new_env auto 50 600
   "$SCRIPT" press
   wait_line start || fail "start not called after hold_ms"
-  clock 2000
+  clock 3001
   "$SCRIPT" release
   wait_line stop || fail "stop not called on release"
   assert_log $'start\nstop'
@@ -92,9 +92,57 @@ test_hold_starts_and_release_stops() {
 test_release_past_threshold_before_timer() {
   new_env auto 5000 300
   "$SCRIPT" press
-  clock 6000
+  clock 8000
   "$SCRIPT" release
   assert_log $'start\nstop'
+}
+
+test_auto_hold_release_within_latch_window_keeps_recording() {
+  new_env auto 50 600 1000
+  "$SCRIPT" press
+  wait_line start || fail "start not called after hold_ms"
+  clock 1500
+  "$SCRIPT" release
+  sleep 0.05
+  assert_log $'start'
+  clock 3000
+  "$SCRIPT" press
+  sleep 0.1
+  clock 4500
+  "$SCRIPT" release
+  wait_line stop || fail "stop not called on next release"
+  assert_log $'start\nstop'
+}
+
+test_auto_hold_release_after_latch_window_stops() {
+  new_env auto 50 600 1000
+  "$SCRIPT" press
+  wait_line start || fail "start not called after hold_ms"
+  clock 3001
+  "$SCRIPT" release
+  wait_line stop || fail "stop not called after the latch window"
+  assert_log $'start\nstop'
+}
+
+test_auto_latch_stop_press_and_double_tap() {
+  new_env auto 50 600 1000
+  "$SCRIPT" press
+  wait_line start || fail "start not called after hold_ms"
+  clock 1500
+  "$SCRIPT" release
+  sleep 0.05
+  clock 2000
+  "$SCRIPT" press
+  clock 2100
+  "$SCRIPT" release
+  wait_line stop || fail "stop not called on the stop press"
+  assert_log $'start\nstop'
+  clock 3000
+  double_tap
+  wait_count 3 || fail "double-tap did not start in auto"
+  "$SCRIPT" cancel
+  wait_line cancel || fail "cancel not called"
+  assert_log $'start\nstop\nstart\ncancel'
 }
 
 test_single_tap_does_nothing_in_auto() {
@@ -105,28 +153,38 @@ test_single_tap_does_nothing_in_auto() {
   assert_log ""
 }
 
-test_double_tap_toggles_both_ways() {
+test_auto_double_tap_starts_and_single_tap_stops() {
   new_env auto 5000 600
   double_tap
-  wait_line toggle || fail "toggle not called on double-tap"
+  wait_line start || fail "start not called on double-tap"
+  clock 2000
+  "$SCRIPT" press
+  clock 2050
+  "$SCRIPT" release
+  wait_line stop || fail "single tap did not stop the recording"
+  assert_log $'start\nstop'
+  clock 3000
   double_tap
-  wait_count 2 || fail "toggle not called on second double-tap"
-  assert_log $'toggle\ntoggle'
+  wait_count 3 || fail "double-tap did not start again after stop"
+  assert_log $'start\nstop\nstart'
 }
 
 test_hold_does_not_stop_double_tap_recording() {
   new_env auto 50 600
   double_tap
-  wait_line toggle || fail "toggle not called"
+  wait_line start || fail "start not called on double-tap"
   clock 2000
   "$SCRIPT" press
   sleep 0.1
   clock 3000
   "$SCRIPT" release
-  assert_log $'toggle'
-  double_tap
-  wait_count 2 || fail "second double-tap did not toggle"
-  assert_log $'toggle\ntoggle'
+  assert_log $'start'
+  clock 4000
+  "$SCRIPT" press
+  clock 4020
+  "$SCRIPT" release
+  wait_line stop || fail "single tap did not stop the recording"
+  assert_log $'start\nstop'
 }
 
 test_push_to_talk_ignores_taps_and_double_taps() {
@@ -145,7 +203,7 @@ test_push_to_talk_ignores_taps_and_double_taps() {
   assert_log $'start\nstop'
 }
 
-test_double_tap_mode_ignores_hold_and_single_tap() {
+test_double_tap_mode_hold_does_nothing_and_single_tap_stops() {
   new_env double-tap 5000 600
   "$SCRIPT" press
   clock 6000
@@ -157,8 +215,158 @@ test_double_tap_mode_ignores_hold_and_single_tap() {
   assert_log ""
   clock 8000
   double_tap
-  wait_line toggle || fail "toggle not called on double-tap"
-  assert_log $'toggle'
+  wait_line start || fail "start not called on double-tap"
+  # Holding while a double-tap recording runs must not stop it.
+  clock 9000
+  "$SCRIPT" press
+  sleep 0.05
+  clock 15000
+  "$SCRIPT" release
+  assert_log $'start'
+  # A single tap stops it, then a new double-tap starts again.
+  clock 16000
+  "$SCRIPT" press
+  clock 16050
+  "$SCRIPT" release
+  wait_line stop || fail "single tap did not stop the recording"
+  assert_log $'start\nstop'
+  clock 17000
+  double_tap
+  wait_count 3 || fail "double-tap did not start again after stop"
+  "$SCRIPT" cancel
+  wait_line cancel || fail "cancel not called"
+  assert_log $'start\nstop\nstart\ncancel'
+}
+
+test_double_tap_mode_ignores_taps_outside_window() {
+  new_env double-tap 5000 600
+  clock 1000
+  "$SCRIPT" press
+  clock 1050
+  "$SCRIPT" release
+  clock 1800
+  "$SCRIPT" press
+  clock 1850
+  "$SCRIPT" release
+  sleep 0.05
+  assert_log ""
+}
+
+test_latch_release_within_window_keeps_recording() {
+  new_env latch 50 600 1000
+  "$SCRIPT" press
+  wait_line start || fail "start not called on hold"
+  clock 1500
+  "$SCRIPT" release
+  sleep 0.05
+  assert_log $'start'
+  clock 3000
+  "$SCRIPT" press
+  sleep 0.1
+  clock 4500
+  "$SCRIPT" release
+  wait_line stop || fail "stop not called on next release"
+  assert_log $'start\nstop'
+}
+
+test_latch_release_after_window_stops() {
+  new_env latch 50 600 1000
+  "$SCRIPT" press
+  wait_line start || fail "start not called on hold"
+  clock 3001
+  "$SCRIPT" release
+  wait_line stop || fail "stop not called on late release"
+  assert_log $'start\nstop'
+}
+
+test_latch_deadline_anchored_to_press() {
+  new_env latch 50 600 1000
+  "$SCRIPT" press
+  clock 1500
+  wait_line start || fail "start not called on hold"
+  # Deadline is press_ts + hold_ms + latch_ms = 2050 even though the hold
+  # timer woke up at clock 1500; 2060 must stop, not latch.
+  clock 2060
+  "$SCRIPT" release
+  wait_line stop || fail "deadline shifted with a delayed hold timer"
+  assert_log $'start\nstop'
+}
+
+test_latch_stop_press_held_long_still_stops() {
+  new_env latch 50 600 1000
+  "$SCRIPT" press
+  wait_line start || fail "start not called on hold"
+  clock 1500
+  "$SCRIPT" release
+  sleep 0.05
+  clock 2000
+  "$SCRIPT" press
+  sleep 0.1
+  clock 5000
+  "$SCRIPT" release
+  wait_line stop || fail "stop not called after holding the stop press"
+  assert_log $'start\nstop'
+}
+
+test_latch_short_tap_and_double_tap_do_nothing() {
+  new_env latch 5000 600 1000
+  "$SCRIPT" press
+  clock 1050
+  "$SCRIPT" release
+  double_tap
+  sleep 0.05
+  assert_log ""
+}
+
+test_latch_release_at_threshold_before_timer_latches() {
+  new_env latch 5000 600 1000
+  "$SCRIPT" press
+  clock 6100
+  "$SCRIPT" release
+  wait_line start || fail "start not called on release past threshold"
+  sleep 0.05
+  assert_log $'start'
+  clock 7000
+  "$SCRIPT" press
+  clock 7100
+  "$SCRIPT" release
+  wait_line stop || fail "stop not called on next release"
+  assert_log $'start\nstop'
+}
+
+test_latch_release_past_threshold_and_window_stops() {
+  new_env latch 5000 600 500
+  "$SCRIPT" press
+  clock 7000
+  "$SCRIPT" release
+  wait_line start || fail "start not called on release past threshold"
+  wait_line stop || fail "stop not called when window also elapsed"
+  assert_log $'start\nstop'
+}
+
+test_cancel_clears_latched_state() {
+  new_env latch 50 600 1000
+  "$SCRIPT" press
+  wait_line start || fail "start not called on hold"
+  clock 1500
+  "$SCRIPT" release
+  sleep 0.05
+  "$SCRIPT" cancel
+  wait_line cancel || fail "cancel not called"
+  assert_log $'start\ncancel'
+  clock 2000
+  "$SCRIPT" press
+  clock 2020
+  "$SCRIPT" release
+  sleep 0.05
+  assert_log $'start\ncancel'
+  clock 3000
+  "$SCRIPT" press
+  wait_count 3 || fail "hold after cancel did not start"
+  clock 5000
+  "$SCRIPT" release
+  wait_line stop || fail "stop not called"
+  assert_log $'start\ncancel\nstart\nstop'
 }
 
 test_cancel_stops_hold_and_clears_state() {
@@ -172,18 +380,19 @@ test_cancel_stops_hold_and_clears_state() {
   assert_log $'start\ncancel'
 }
 
-test_cancel_clears_toggle_state() {
+test_cancel_clears_double_tap_state() {
   new_env auto 50 600
   double_tap
-  wait_line toggle || fail "toggle not called"
+  wait_line start || fail "start not called on double-tap"
   "$SCRIPT" cancel
   wait_line cancel || fail "cancel not called"
   clock 2000
   "$SCRIPT" press
-  wait_line start || fail "hold ignored after cancel cleared toggle"
+  wait_count 3 || fail "hold ignored after cancel cleared double-tap state"
+  clock 4001
   "$SCRIPT" release
   wait_line stop || fail "stop not called"
-  assert_log $'toggle\ncancel\nstart\nstop'
+  assert_log $'start\ncancel\nstart\nstop'
 }
 
 test_repeated_press_is_ignored() {
@@ -191,7 +400,7 @@ test_repeated_press_is_ignored() {
   "$SCRIPT" press
   "$SCRIPT" press
   wait_line start || fail "start not called on hold"
-  clock 2000
+  clock 3001
   "$SCRIPT" release
   wait_line stop || fail "stop not called on release"
   assert_log $'start\nstop'
@@ -205,7 +414,6 @@ hold_ms=50
 double_tap_ms=600
 cmd_start=""
 cmd_stop=""
-cmd_toggle=""
 cmd_cancel=""
 EOF
   "$SCRIPT" press
@@ -221,11 +429,11 @@ test_invalid_config_falls_back_to_defaults() {
 mode=bogus
 hold_ms=250
 double_tap_ms=600
-cmd_toggle="echo toggle >> '$LOG'"
+cmd_start="echo start >> '$LOG'"
 EOF
   double_tap
-  wait_line toggle || fail "fallback did not keep auto mode"
-  assert_log $'toggle'
+  wait_line start || fail "fallback did not keep auto mode"
+  assert_log $'start'
 }
 
 test_help_and_bad_usage() {
@@ -311,13 +519,25 @@ test_uninstall_removes_sway_block() {
 tests=(
   test_hold_starts_and_release_stops
   test_release_past_threshold_before_timer
+  test_auto_hold_release_within_latch_window_keeps_recording
+  test_auto_hold_release_after_latch_window_stops
+  test_auto_latch_stop_press_and_double_tap
   test_single_tap_does_nothing_in_auto
-  test_double_tap_toggles_both_ways
+  test_auto_double_tap_starts_and_single_tap_stops
   test_hold_does_not_stop_double_tap_recording
   test_push_to_talk_ignores_taps_and_double_taps
-  test_double_tap_mode_ignores_hold_and_single_tap
+  test_double_tap_mode_hold_does_nothing_and_single_tap_stops
+  test_double_tap_mode_ignores_taps_outside_window
+  test_latch_release_within_window_keeps_recording
+  test_latch_release_after_window_stops
+  test_latch_deadline_anchored_to_press
+  test_latch_stop_press_held_long_still_stops
+  test_latch_short_tap_and_double_tap_do_nothing
+  test_latch_release_at_threshold_before_timer_latches
+  test_latch_release_past_threshold_and_window_stops
+  test_cancel_clears_latched_state
   test_cancel_stops_hold_and_clears_state
-  test_cancel_clears_toggle_state
+  test_cancel_clears_double_tap_state
   test_repeated_press_is_ignored
   test_empty_commands_are_noops
   test_invalid_config_falls_back_to_defaults

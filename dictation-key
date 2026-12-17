@@ -5,11 +5,15 @@
 #
 # The mode and the commands come from ~/.config/dictation-key/config.conf,
 # a shell file sourced as-is:
-#   - auto: double-tap toggles, holding the key is push-to-talk;
+#   - auto: double-tap starts recording (a single tap stops it), and holding
+#     past hold_ms also starts recording; releasing within latch_ms keeps it
+#     running (next press stops), releasing later stops it like push-to-talk;
 #   - push-to-talk: only holding the key past hold_ms records, release stops;
-#   - double-tap: only two short taps toggle; holding does nothing.
+#   - double-tap: two short taps start recording, a single tap stops it;
+#     holding does nothing;
+#   - latch: like the hold in auto, without double-tap or single-tap handling.
 #
-# A dictation started by double-tap is only stopped by double-tap; holding the
+# A dictation started by double-tap is stopped by a single tap; holding the
 # key does not stop it. `cancel` also aborts a transcription already running
 # after a hold was released.
 #
@@ -17,9 +21,9 @@
 #   mode=auto
 #   double_tap_ms=300
 #   hold_ms=150
+#   latch_ms=1000
 #   cmd_start="vicinae dictation start"
 #   cmd_stop="vicinae dictation stop"
-#   cmd_toggle="vicinae dictation toggle"
 #   cmd_cancel="vicinae dictation cancel"
 set -u
 
@@ -43,9 +47,9 @@ esac
 mode="auto"
 double_tap_ms=300
 hold_ms=150
+latch_ms=1000
 cmd_start=""
 cmd_stop=""
-cmd_toggle=""
 cmd_cancel=""
 
 CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/dictation-key/config.conf"
@@ -55,11 +59,12 @@ if [[ -r "$CONFIG" ]]; then
 fi
 
 case "$mode" in
-  auto|push-to-talk|double-tap) ;;
+  auto|push-to-talk|double-tap|latch) ;;
   *) mode="auto" ;;
 esac
 [[ "$double_tap_ms" =~ ^[0-9]+$ ]] || double_tap_ms=300
 [[ "$hold_ms" =~ ^[0-9]+$ ]] || hold_ms=150
+[[ "$latch_ms" =~ ^[0-9]+$ ]] || latch_ms=1000
 
 # Defined after sourcing the config so it cannot shadow internal variables.
 STATE_DIR="${XDG_RUNTIME_DIR:-/tmp/dictation-key-$UID}"
@@ -81,34 +86,67 @@ run_cmd() {
   [[ -n "$1" ]] && sh -c "$1"
 }
 read_state() {
-  read -r press_ts last_tap token ptt last_gap toggle_active < <(cat "$STATE" 2>/dev/null || echo "0 0 - 0 0 0")
-  [[ "$press_ts" =~ ^[0-9]+$ ]] || press_ts=0
-  [[ "$last_tap" =~ ^[0-9]+$ ]] || last_tap=0
-  [[ -n "$token" ]] || token="-"
-  [[ "$ptt" =~ ^[0-9]+$ ]] || ptt=0
-  [[ "$last_gap" =~ ^[0-9]+$ ]] || last_gap=0
-  [[ "$toggle_active" =~ ^[0-9]+$ ]] || toggle_active=0
+  press_ts=0
+  last_tap=0
+  token="-"
+  active="none"
+  deadline=0
+  [[ -r "$STATE" ]] || return 0
+  local key val
+  while IFS='=' read -r key val; do
+    case "$key" in
+      press_ts|last_tap|deadline)
+        [[ "$val" =~ ^[0-9]+$ ]] && printf -v "$key" '%s' "$val"
+        ;;
+      token)
+        [[ -n "$val" ]] && token="$val"
+        ;;
+      active)
+        [[ "$val" =~ ^(none|ptt|latch-window|latched|double-tap)$ ]] && active="$val"
+        ;;
+    esac
+  done < "$STATE"
 }
-write_state() { printf '%s %s %s %s %s %s\n' "$1" "$2" "$3" "$4" "$5" "$6" > "$STATE"; }
+write_state() {
+  printf 'press_ts=%s\nlast_tap=%s\ntoken=%s\nactive=%s\ndeadline=%s\n' \
+    "$1" "$2" "$3" "$4" "$5" > "$STATE"
+}
+clear_state() { write_state 0 0 - none 0; }
 
+mode_uses_double_tap() { [[ "$mode" == auto || "$mode" == double-tap ]]; }
+latch_deadline() { printf '%s' $(( press_ts + hold_ms + latch_ms )); }
+
+# active holds the resolved gesture the recording is in, so the end gesture
+# follows that mode once started:
+#   - none: no recording in progress;
+#   - ptt: started by a hold in push-to-talk; release stops;
+#   - latch-window: started by a hold; release before deadline latches,
+#     release after deadline stops;
+#   - latched: latched; the next press stops on release;
+#   - double-tap: started by double-tap; a short tap stops, holding does not.
 read_state
 
 if [[ "$event" == held ]]; then
   # Wakes up hold_ms after a press: ignore the wake-up if that press has
-  # already been released or replaced; otherwise start recording only when the
-  # mode allows push-to-talk and no double-tap dictation is already running.
-  if [[ "$token" != "${2:-}" || "$press_ts" == 0 || "$ptt" != 0 ]]; then
+  # already been released or replaced, or if a recording is already active.
+  if [[ "$token" != "${2:-}" || "$press_ts" == 0 || "$active" != none ]]; then
     exit 0
   fi
-  if [[ "$mode" == auto || "$mode" == push-to-talk ]] && [[ "$toggle_active" == 0 ]]; then
-    write_state "$press_ts" "$last_tap" "$token" 1 "$last_gap" "$toggle_active"
-    run_cmd "$cmd_start"
-  fi
+  case "$mode" in
+    push-to-talk)
+      write_state "$press_ts" "$last_tap" "$token" ptt 0
+      run_cmd "$cmd_start"
+      ;;
+    auto|latch)
+      write_state "$press_ts" "$last_tap" "$token" latch-window "$(latch_deadline)"
+      run_cmd "$cmd_start"
+      ;;
+  esac
   exit 0
 fi
 
 if [[ "$event" == cancel ]]; then
-  write_state 0 0 - 0 "$last_gap" 0
+  clear_state
   run_cmd "$cmd_cancel"
   exit 0
 fi
@@ -122,12 +160,16 @@ if [[ "$event" == press ]]; then
   fi
   t=$(now_ms)
   token="$$-$t-$RANDOM"
-  write_state "$t" "$last_tap" "$token" 0 "$last_gap" "$toggle_active"
-  if [[ "$mode" == auto || "$mode" == push-to-talk ]] && (( toggle_active == 0 )); then
-    delay=$(printf '%d.%03d' $((hold_ms / 1000)) $((hold_ms % 1000)))
-    # Close the inherited lock fd before sleeping so release is not blocked by
-    # the hold checker.
-    ( exec 9>&-; sleep "$delay"; "$0" held "$token" ) </dev/null >/dev/null 2>&1 &
+  write_state "$t" "$last_tap" "$token" "$active" 0
+  if [[ "$active" == none ]]; then
+    case "$mode" in
+      auto|push-to-talk|latch)
+        delay=$(printf '%d.%03d' $((hold_ms / 1000)) $((hold_ms % 1000)))
+        # Close the inherited lock fd before sleeping so release is not
+        # blocked by the hold checker.
+        ( exec 9>&-; sleep "$delay"; "$0" held "$token" ) </dev/null >/dev/null 2>&1 &
+        ;;
+    esac
   fi
   exit 0
 fi
@@ -137,34 +179,70 @@ if (( press_ts == 0 )); then
   exit 0
 fi
 t=$(now_ms)
-if (( ptt == 1 )); then
-  write_state 0 0 - 0 "$last_gap" "$toggle_active"
-  run_cmd "$cmd_stop"
-elif (( t - press_ts >= hold_ms )); then
-  # Released right at the threshold before the checker woke up. A hold is
-  # push-to-talk only when a double-tap dictation is not already running.
-  write_state 0 0 - 0 "$last_gap" "$toggle_active"
-  if (( toggle_active == 0 )) && [[ "$mode" == auto || "$mode" == push-to-talk ]]; then
-    run_cmd "$cmd_start"
+case "$active" in
+  ptt)
+    clear_state
     run_cmd "$cmd_stop"
-  fi
-elif [[ "$mode" == push-to-talk ]]; then
-  # Forced push-to-talk: a short tap does nothing.
-  write_state 0 0 - 0 "$last_gap" "$toggle_active"
-else
-  gap=0
-  if (( last_tap > 0 && press_ts > last_tap )); then
-    gap=$((press_ts - last_tap))
-  fi
-  if (( last_tap > 0 && press_ts - last_tap <= double_tap_ms )); then
-    if (( toggle_active == 1 )); then
-      toggle_active=0
+    ;;
+  latch-window)
+    if (( t <= deadline )); then
+      # Released within the latch window: keep recording until the next press.
+      write_state 0 "$last_tap" - latched 0
     else
-      toggle_active=1
+      # Held past the window: push-to-talk, release stops.
+      clear_state
+      run_cmd "$cmd_stop"
     fi
-    write_state 0 0 - 0 "$gap" "$toggle_active"
-    run_cmd "$cmd_toggle"
-  else
-    write_state 0 "$press_ts" - 0 "$gap" "$toggle_active"
-  fi
-fi
+    ;;
+  latched)
+    # Release of the stop press.
+    clear_state
+    run_cmd "$cmd_stop"
+    ;;
+  double-tap)
+    if (( t - press_ts < hold_ms )); then
+      # A single tap stops a recording started by double-tap.
+      clear_state
+      run_cmd "$cmd_stop"
+    else
+      # Holding does not stop a double-tap recording; keep it active.
+      write_state 0 "$last_tap" - double-tap 0
+    fi
+    ;;
+  *)
+    if (( t - press_ts >= hold_ms )); then
+      # Released right at the threshold before the checker woke up, or held in
+      # a mode that ignores holds.
+      deadline=$(latch_deadline)
+      case "$mode" in
+        push-to-talk)
+          clear_state
+          run_cmd "$cmd_start"
+          run_cmd "$cmd_stop"
+          ;;
+        auto|latch)
+          run_cmd "$cmd_start"
+          if (( t <= deadline )); then
+            write_state 0 "$last_tap" - latched 0
+          else
+            clear_state
+            run_cmd "$cmd_stop"
+          fi
+          ;;
+        *)
+          clear_state
+          ;;
+      esac
+    elif mode_uses_double_tap; then
+      if (( last_tap > 0 && press_ts - last_tap <= double_tap_ms )); then
+        write_state 0 0 - double-tap 0
+        run_cmd "$cmd_start"
+      else
+        write_state 0 "$press_ts" - none 0
+      fi
+    else
+      # Push-to-talk and latch: a short tap does nothing.
+      clear_state
+    fi
+    ;;
+esac
